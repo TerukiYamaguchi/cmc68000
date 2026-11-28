@@ -1,15 +1,20 @@
 /*
- * singlestep_68000.c — SingleStepTests/680x0（68000 v1）による命令単位の検証（Issue #1 段階 1）
+ * singlestep_68000.c — SingleStepTests/680x0（68000 v1）による命令単位の検証（Issue #1 段階 1・2）
  *
  * 各テストの initial 状態をコアへ注入し、mc68k_execute(cpu, 1) で1命令だけ実行して、
- * final 状態（レジスタ、SR、PC、プリフェッチキュー、RAM）と比較する。
+ * 次の2種類を独立に検査する。
+ *   状態（段階 1）: final 状態（レジスタ、SR、PC、プリフェッチキュー、RAM）との一致
+ *   サイクル数（段階 2）: mc68k_execute の戻り値と length の一致
  *
  *   test_singlestep_68000 --data DIR [--baseline FILE] [--write-baseline FILE]
+ *                         [--cycle-baseline FILE] [--write-cycle-baseline FILE]
  *                         [--report] [--details N] [--only OP]
  *
- *   --data DIR             68000/v1 の *.json.gz があるディレクトリ
- *   --baseline FILE        既知の不合格テスト一覧。これに無い不合格があれば非0で終了する
- *   --write-baseline FILE  今回の不合格テスト一覧を FILE へ書く
+ *   --data DIR                   68000/v1 の *.json.gz があるディレクトリ
+ *   --baseline FILE              状態の既知の不合格テスト一覧。これに無い不合格があれば非0で終了する
+ *   --write-baseline FILE        今回の状態の不合格テスト一覧を FILE へ書く
+ *   --cycle-baseline FILE        サイクル数の既知の不合格テスト一覧（扱いは --baseline と同じ）
+ *   --write-cycle-baseline FILE  今回のサイクル数の不合格テスト一覧を FILE へ書く
  *   --report               判定しない（全件を報告して 0 で終了する。入力エラーは除く）
  *   --details N            操作ごとに表示する不一致の詳細件数（既定 3）
  *   --only OP              指定した操作（ファイル名から .json.gz を除いたもの）だけ実行する
@@ -18,6 +23,7 @@
  *   pc は命令先頭のアドレス（prefetch[0] の位置）で、次にフェッチする語は pc+4。
  *   usp/ssp はそれぞれのスタックポインタの値で、使用中の側は A7 に相当する。
  *   initial の ram には pc と pc+2 の語が含まれない（プリフェッチキューにだけある）。
+ *   length は DTACK 即応答（ウェイトなし）での総サイクル数。例外処理を含む。
  *
  * 公開 API には全レジスタとプリフェッチキューを設定する手段が無いので、tests/cpu の試験と同じく
  * cpu/cpu_internal.h を include してフィールドへ直接書く。
@@ -80,6 +86,7 @@ typedef struct {
     char name[NAME_MAX_LEN];
     ss_state_t initial;
     ss_state_t final;
+    uint32_t length; /* 総サイクル数 */
 } ss_test_t;
 
 /* ================================================================== */
@@ -267,11 +274,11 @@ static bool parse_state(ssj_parser_t *ps, ss_state_t *st) {
     return true;
 }
 
-/* テスト1件を読む。length・transactions は段階 1 では使わないので読み飛ばす。 */
+/* テスト1件を読む。transactions は段階 3 まで使わないので読み飛ばす。 */
 static bool parse_test(ssj_parser_t *ps, ss_test_t *t) {
     if (!ssj_expect(ps, '{'))
         return false;
-    bool has_name = false, has_initial = false, has_final = false;
+    bool has_name = false, has_initial = false, has_final = false, has_length = false;
     bool first = true;
     while (ssj_next_element(ps, '}', &first)) {
         char key[32];
@@ -287,6 +294,9 @@ static bool parse_test(ssj_parser_t *ps, ss_test_t *t) {
         } else if (strcmp(key, "final") == 0) {
             ok = parse_state(ps, &t->final);
             has_final = true;
+        } else if (strcmp(key, "length") == 0) {
+            ok = ssj_u32(ps, &t->length);
+            has_length = true;
         } else {
             ok = ssj_skip_value(ps);
         }
@@ -295,8 +305,8 @@ static bool parse_test(ssj_parser_t *ps, ss_test_t *t) {
     }
     if (ps->failed)
         return false;
-    if (!has_name || !has_initial || !has_final)
-        return ssj_fail(ps, "test is missing name/initial/final");
+    if (!has_name || !has_initial || !has_final || !has_length)
+        return ssj_fail(ps, "test is missing name/initial/final/length");
     return true;
 }
 
@@ -388,7 +398,8 @@ typedef struct {
     char text[DETAIL_MAX_LEN];
     size_t len;
     uint32_t sr_diff; /* SR の不一致ビット */
-    bool other_diff;  /* SR 以外の不一致 */
+    bool other_diff;  /* SR 以外の状態の不一致 */
+    bool cycles_diff; /* サイクル数の不一致（状態とは別に判定する） */
 } ss_diff_t;
 
 static void diff_add(ss_diff_t *df, const char *fmt, ...) {
@@ -469,11 +480,15 @@ static void compare_ram(const ss_state_t *fin, ss_diff_t *df) {
         g_expected_mark[g_written[i]] = 0;
 }
 
-/* 1件実行して比較する。一致なら true。 */
-static bool run_test(mc68k_state_t *cpu, const ss_test_t *t, ss_diff_t *df) {
+/* 1件実行して比較する。結果は df に入る（状態の一致は state_ok()、サイクル数は cycles_diff）。 */
+static void run_test(mc68k_state_t *cpu, const ss_test_t *t, ss_diff_t *df) {
     memset(df, 0, sizeof(*df));
     inject_state(cpu, &t->initial);
-    mc68k_execute(cpu, ONE_STEP_CYCLES);
+    const int cycles = mc68k_execute(cpu, ONE_STEP_CYCLES);
+    if (cycles < 0 || (uint32_t)cycles != t->length) {
+        df->cycles_diff = true;
+        diff_add(df, " cycles=%d(exp %" PRIu32 ")", cycles, t->length);
+    }
     compare_regs(cpu, &t->final, df);
     compare_prefetch(cpu, &t->final, df);
     compare_ram(&t->final, df);
@@ -485,6 +500,9 @@ static bool run_test(mc68k_state_t *cpu, const ss_test_t *t, ss_diff_t *df) {
         df->other_diff = true;
         diff_add(df, " (harness: touched-address list overflow)");
     }
+}
+
+static bool state_ok(const ss_diff_t *df) {
     return !df->other_diff && df->sr_diff == 0;
 }
 
@@ -673,15 +691,18 @@ static void write_ranges(FILE *fp, const ss_failset_t *f) {
     }
 }
 
-static bool write_baseline(const char *path, const ss_failsets_t *fs) {
+static bool write_baseline(const char *path, const ss_failsets_t *fs, const char *label,
+                           const char *option) {
     FILE *fp = fopen(path, "w");
     if (!fp) {
         fprintf(stderr, "error: cannot write baseline %s: %s\n", path, strerror(errno));
         return false;
     }
-    fprintf(fp, "# SingleStepTests 68000 v1 の既知の不合格テスト（Issue #1）。\n"
-                "# 形式: op,不合格テストの番号（ファイル内の 0 始まりの位置。範囲表記）\n"
-                "# test_singlestep_68000 --write-baseline で生成する。手で編集しない。\n");
+    fprintf(fp,
+            "# SingleStepTests 68000 v1 の既知の不合格テスト（Issue #1、%s）。\n"
+            "# 形式: op,不合格テストの番号（ファイル内の 0 始まりの位置。範囲表記）\n"
+            "# test_singlestep_68000 %s で生成する。手で編集しない。\n",
+            label, option);
     for (size_t i = 0; i < fs->count; i++) {
         if (fs->items[i].count == 0)
             continue;
@@ -701,18 +722,24 @@ static bool write_baseline(const char *path, const ss_failsets_t *fs) {
 /* 操作ファイルの実行                                                   */
 /* ================================================================== */
 
+/* 独立に判定する検査の種類。それぞれに基準値と不合格一覧を持つ。 */
+typedef enum { CHECK_STATE, CHECK_CYCLES, CHECK_COUNT } ss_check_kind_t;
+
+typedef struct {
+    const char *label;              /* 出力の見出し */
+    const char *write_option;       /* 基準値を生成するオプション名（ファイルの注記用） */
+    const char *baseline_path;      /* NULL なら判定しない */
+    const char *write_baseline_path;
+    ss_failsets_t known, failed;
+    uint64_t passed, regressions, fixed;
+} ss_check_t;
+
 typedef struct {
     const char *data_dir;
-    const char *baseline_path;
-    const char *write_baseline_path;
     const char *only;
     bool report;
     int details;
 } ss_options_t;
-
-typedef struct {
-    uint64_t total, passed, undef_only, regressions, fixed;
-} ss_totals_t;
 
 /* 不一致の詳細1件。操作の集計行の後にまとめて表示する。 */
 typedef struct {
@@ -725,19 +752,80 @@ static void format_detail(ss_detail_t *out, const ss_test_t *t, uint32_t index,
              index, t->name, df->text);
 }
 
+/* 1操作分の、検査ごとの集計。 */
+typedef struct {
+    ss_failset_t *failed;      /* 今回の不合格一覧（この操作の分） */
+    const ss_failset_t *known; /* 基準値（この操作の分。無ければ NULL） */
+    uint64_t passed, regressions;
+} ss_op_check_t;
+
+/* 1件の結果を検査1種類分だけ記録する。新しい不合格なら *is_new を立てる。 */
+static bool record_result(ss_op_check_t *oc, const ss_check_t *check, uint32_t index, bool pass,
+                          bool *is_new) {
+    if (pass) {
+        oc->passed++;
+        return true;
+    }
+    if (!failset_push(oc->failed, index)) {
+        fprintf(stderr, "error: out of memory\n");
+        return false;
+    }
+    if (check->baseline_path && !failset_contains(oc->known, index)) {
+        oc->regressions++;
+        *is_new = true;
+    }
+    return true;
+}
+
+static uint64_t count_fixed(const ss_failset_t *known, const ss_failset_t *failed) {
+    uint64_t fixed = 0;
+    if (known)
+        for (size_t i = 0; i < known->count; i++)
+            if (!failset_contains(failed, known->indices[i]))
+                fixed++;
+    return fixed;
+}
+
+static double percent(uint64_t passed, uint64_t total) {
+    return total ? 100.0 * (double)passed / (double)total : 0.0;
+}
+
+static void print_op_summary(const char *op, uint64_t total, uint64_t undef_only,
+                             const ss_op_check_t oc[CHECK_COUNT], const uint64_t fixed[CHECK_COUNT],
+                             const ss_check_t checks[CHECK_COUNT]) {
+    printf("%-14s", op);
+    for (int k = 0; k < CHECK_COUNT; k++)
+        printf("  %s %5" PRIu64 "/%5" PRIu64 " (%6.2f%%)", checks[k].label, oc[k].passed, total,
+               percent(oc[k].passed, total));
+    if (undef_only)
+        printf("  undefined-flags-only=%" PRIu64, undef_only);
+    for (int k = 0; k < CHECK_COUNT; k++) {
+        if (oc[k].regressions)
+            printf("  NEW-FAIL(%s)=%" PRIu64, checks[k].label, oc[k].regressions);
+        if (fixed[k])
+            printf("  fixed(%s)=%" PRIu64, checks[k].label, fixed[k]);
+    }
+    printf("\n");
+}
+
 /* 1ファイル分を実行する。入力エラーなら false。 */
 static bool run_op_file(mc68k_state_t *cpu, const char *path, const char *op,
-                        const ss_options_t *opt, const ss_failset_t *known, ss_failset_t *failed,
-                        ss_totals_t *totals) {
+                        const ss_options_t *opt, ss_check_t checks[CHECK_COUNT],
+                        uint64_t *total_out, uint64_t *undef_only_out) {
+    ss_op_check_t oc[CHECK_COUNT];
+    memset(oc, 0, sizeof(oc));
+    for (int k = 0; k < CHECK_COUNT; k++) {
+        oc[k].failed = failsets_add(&checks[k].failed, op);
+        oc[k].known = failsets_find(&checks[k].known, op);
+        if (!oc[k].failed) {
+            fprintf(stderr, "error: out of memory\n");
+            return false;
+        }
+    }
     size_t len;
     char *text = load_gz(path, &len);
     if (!text)
         return false;
-    static ss_test_t test;
-    ssj_parser_t ps;
-    ssj_init(&ps, text, len);
-    const uint32_t mask = undefined_ccr_mask(op);
-    uint64_t total = 0, passed = 0, undef_only = 0, regressions = 0;
     ss_detail_t *details = NULL;
     if (opt->details > 0) {
         details = calloc((size_t)opt->details, sizeof(*details));
@@ -747,6 +835,11 @@ static bool run_op_file(mc68k_state_t *cpu, const char *path, const char *op,
             return false;
         }
     }
+    static ss_test_t test;
+    ssj_parser_t ps;
+    ssj_init(&ps, text, len);
+    const uint32_t mask = undefined_ccr_mask(op);
+    uint64_t total = 0, undef_only = 0;
     int shown = 0;
     bool first = true;
     bool ok = ssj_expect(&ps, '[');
@@ -761,54 +854,39 @@ static bool run_op_file(mc68k_state_t *cpu, const char *path, const char *op,
         }
         const uint32_t index = (uint32_t)total++;
         ss_diff_t df;
-        if (run_test(cpu, &test, &df)) {
-            passed++;
-            continue;
-        }
-        if (!df.other_diff && (df.sr_diff & ~mask) == 0)
+        run_test(cpu, &test, &df);
+        const bool pass[CHECK_COUNT] = {[CHECK_STATE] = state_ok(&df),
+                                        [CHECK_CYCLES] = !df.cycles_diff};
+        if (!pass[CHECK_STATE] && !df.other_diff && (df.sr_diff & ~mask) == 0)
             undef_only++;
-        if (!failset_push(failed, index)) {
-            fprintf(stderr, "error: out of memory\n");
-            free(details);
-            free(text);
-            return false;
-        }
-        const bool is_new = opt->baseline_path && !failset_contains(known, index);
-        if (is_new)
-            regressions++;
-        if (shown < opt->details)
+        bool is_new = false;
+        for (int k = 0; ok && k < CHECK_COUNT; k++)
+            ok = record_result(&oc[k], &checks[k], index, pass[k], &is_new);
+        if (ok && (!pass[CHECK_STATE] || !pass[CHECK_CYCLES]) && shown < opt->details)
             format_detail(&details[shown++], &test, index, &df, is_new);
     }
     if (ok && !ps.failed)
         ok = ssj_finish(&ps);
     free(text);
-    if (!ok || ps.failed) {
-        fprintf(stderr, "error: %s: %s\n", path, ps.error);
+    if (!ok) {
+        if (ps.failed)
+            fprintf(stderr, "error: %s: %s\n", path, ps.error);
         free(details);
         return false;
     }
-    uint64_t fixed = 0;
-    if (known)
-        for (size_t i = 0; i < known->count; i++)
-            if (!failset_contains(failed, known->indices[i]))
-                fixed++;
-    printf("%-14s %5" PRIu64 "/%5" PRIu64 " (%6.2f%%)", op, passed, total,
-           total ? 100.0 * (double)passed / (double)total : 0.0);
-    if (undef_only)
-        printf("  undefined-flags-only=%" PRIu64, undef_only);
-    if (regressions)
-        printf("  NEW-FAIL=%" PRIu64, regressions);
-    if (fixed)
-        printf("  fixed=%" PRIu64, fixed);
-    printf("\n");
+    uint64_t fixed[CHECK_COUNT];
+    for (int k = 0; k < CHECK_COUNT; k++) {
+        fixed[k] = count_fixed(oc[k].known, oc[k].failed);
+        checks[k].passed += oc[k].passed;
+        checks[k].regressions += oc[k].regressions;
+        checks[k].fixed += fixed[k];
+    }
+    print_op_summary(op, total, undef_only, oc, fixed, checks);
     for (int i = 0; i < shown; i++)
         printf("%s\n", details[i].line);
     free(details);
-    totals->total += total;
-    totals->passed += passed;
-    totals->undef_only += undef_only;
-    totals->regressions += regressions;
-    totals->fixed += fixed;
+    *total_out += total;
+    *undef_only_out += undef_only;
     return true;
 }
 
@@ -871,12 +949,13 @@ static char **list_op_files(const char *dir, size_t *count_out) {
 
 static void usage(const char *argv0) {
     fprintf(stderr,
-            "usage: %s --data DIR [--baseline FILE] [--write-baseline FILE] [--report]\n"
-            "          [--details N] [--only OP]\n",
+            "usage: %s --data DIR [--baseline FILE] [--write-baseline FILE]\n"
+            "          [--cycle-baseline FILE] [--write-cycle-baseline FILE]\n"
+            "          [--report] [--details N] [--only OP]\n",
             argv0);
 }
 
-static bool parse_args(int argc, char **argv, ss_options_t *opt) {
+static bool parse_args(int argc, char **argv, ss_options_t *opt, ss_check_t checks[CHECK_COUNT]) {
     memset(opt, 0, sizeof(*opt));
     opt->details = DEFAULT_DETAILS;
     for (int i = 1; i < argc; i++) {
@@ -885,9 +964,13 @@ static bool parse_args(int argc, char **argv, ss_options_t *opt) {
         if (strcmp(a, "--data") == 0 && has_value)
             opt->data_dir = argv[++i];
         else if (strcmp(a, "--baseline") == 0 && has_value)
-            opt->baseline_path = argv[++i];
+            checks[CHECK_STATE].baseline_path = argv[++i];
         else if (strcmp(a, "--write-baseline") == 0 && has_value)
-            opt->write_baseline_path = argv[++i];
+            checks[CHECK_STATE].write_baseline_path = argv[++i];
+        else if (strcmp(a, "--cycle-baseline") == 0 && has_value)
+            checks[CHECK_CYCLES].baseline_path = argv[++i];
+        else if (strcmp(a, "--write-cycle-baseline") == 0 && has_value)
+            checks[CHECK_CYCLES].write_baseline_path = argv[++i];
         else if (strcmp(a, "--only") == 0 && has_value)
             opt->only = argv[++i];
         else if (strcmp(a, "--details") == 0 && has_value) {
@@ -904,32 +987,62 @@ static bool parse_args(int argc, char **argv, ss_options_t *opt) {
     return opt->data_dir != NULL;
 }
 
+static void print_totals(uint64_t total, uint64_t undef_only, const ss_check_t checks[CHECK_COUNT]) {
+    printf("TOTAL         ");
+    for (int k = 0; k < CHECK_COUNT; k++)
+        printf("  %s %" PRIu64 "/%" PRIu64 " (%.2f%%)", checks[k].label, checks[k].passed, total,
+               percent(checks[k].passed, total));
+    printf("  undefined-flags-only=%" PRIu64 "\n", undef_only);
+    for (int k = 0; k < CHECK_COUNT; k++) {
+        if (!checks[k].baseline_path)
+            continue;
+        printf("%-14s  NEW-FAIL=%" PRIu64 "  fixed=%" PRIu64 "\n", checks[k].label,
+               checks[k].regressions, checks[k].fixed);
+        if (checks[k].fixed > 0)
+            printf("note: %" PRIu64 " known %s failures now pass; regenerate the baseline with "
+                   "%s\n",
+                   checks[k].fixed, checks[k].label, checks[k].write_option);
+    }
+}
+
+static void free_checks(ss_check_t checks[CHECK_COUNT]) {
+    for (int k = 0; k < CHECK_COUNT; k++) {
+        failsets_free(&checks[k].known);
+        failsets_free(&checks[k].failed);
+    }
+}
+
 int main(int argc, char **argv) {
+    ss_check_t checks[CHECK_COUNT] = {
+        [CHECK_STATE] = {.label = "state", .write_option = "--write-baseline"},
+        [CHECK_CYCLES] = {.label = "cycles", .write_option = "--write-cycle-baseline"},
+    };
     ss_options_t opt;
-    if (!parse_args(argc, argv, &opt)) {
+    if (!parse_args(argc, argv, &opt, checks)) {
         usage(argv[0]);
         return EXIT_INPUT;
     }
-    ss_failsets_t known = {0}, failed = {0};
-    if (opt.baseline_path && !load_baseline(opt.baseline_path, &known))
-        return EXIT_INPUT;
+    for (int k = 0; k < CHECK_COUNT; k++) {
+        if (checks[k].baseline_path && !load_baseline(checks[k].baseline_path, &checks[k].known)) {
+            free_checks(checks);
+            return EXIT_INPUT;
+        }
+    }
 
     size_t nfiles = 0;
     char **files = list_op_files(opt.data_dir, &nfiles);
     if (!files) {
-        failsets_free(&known);
+        free_checks(checks);
         return EXIT_INPUT;
     }
 
     mc68k_bus_t bus = make_bus();
     mc68k_state_t *cpu = mc68k_create_model(&bus, MC68K_MODEL_68000);
-    if (!cpu) {
+    bool ok = cpu != NULL;
+    if (!ok)
         fprintf(stderr, "error: mc68k_create_model failed\n");
-        return EXIT_INPUT;
-    }
 
-    ss_totals_t totals = {0};
-    bool ok = true;
+    uint64_t total = 0, undef_only = 0;
     size_t ran = 0;
     for (size_t i = 0; ok && i < nfiles; i++) {
         char op[OP_MAX_LEN];
@@ -949,46 +1062,35 @@ int main(int argc, char **argv) {
             ok = false;
             break;
         }
-        ss_failset_t *f = failsets_add(&failed, op);
-        if (!f) {
-            fprintf(stderr, "error: out of memory\n");
-            ok = false;
-            break;
-        }
-        ok = run_op_file(cpu, path, op, &opt, failsets_find(&known, op), f, &totals);
+        ok = run_op_file(cpu, path, op, &opt, checks, &total, &undef_only);
         ran++;
     }
     if (ok && opt.only && ran == 0) {
         fprintf(stderr, "error: op %s not found in %s\n", opt.only, opt.data_dir);
         ok = false;
     }
+    if (ok)
+        print_totals(total, undef_only, checks);
+    for (int k = 0; ok && k < CHECK_COUNT; k++)
+        if (checks[k].write_baseline_path)
+            ok = write_baseline(checks[k].write_baseline_path, &checks[k].failed, checks[k].label,
+                                checks[k].write_option);
 
-    if (ok) {
-        printf("TOTAL          %" PRIu64 "/%" PRIu64 " (%.2f%%)  undefined-flags-only=%" PRIu64,
-               totals.passed, totals.total,
-               totals.total ? 100.0 * (double)totals.passed / (double)totals.total : 0.0,
-               totals.undef_only);
-        if (opt.baseline_path)
-            printf("  NEW-FAIL=%" PRIu64 "  fixed=%" PRIu64, totals.regressions, totals.fixed);
-        printf("\n");
-        if (opt.baseline_path && totals.fixed > 0)
-            printf("note: %" PRIu64 " known failures now pass; regenerate the baseline with "
-                   "--write-baseline\n",
-                   totals.fixed);
-    }
-    if (ok && opt.write_baseline_path)
-        ok = write_baseline(opt.write_baseline_path, &failed);
+    bool regressed = false;
+    for (int k = 0; k < CHECK_COUNT; k++)
+        if (checks[k].baseline_path && checks[k].regressions > 0)
+            regressed = true;
 
-    mc68k_destroy(cpu);
+    if (cpu)
+        mc68k_destroy(cpu);
     for (size_t i = 0; i < nfiles; i++)
         free(files[i]);
     free(files);
-    failsets_free(&known);
-    failsets_free(&failed);
+    free_checks(checks);
 
     if (!ok)
         return EXIT_INPUT;
-    if (!opt.report && opt.baseline_path && totals.regressions > 0)
+    if (!opt.report && regressed)
         return EXIT_REGRESSION;
     return EXIT_PASS;
 }

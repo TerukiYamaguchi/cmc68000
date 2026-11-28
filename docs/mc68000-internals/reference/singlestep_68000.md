@@ -1,8 +1,8 @@
 # SingleStepTests 68000 v1 による検証
 
 SingleStepTests/680x0 の 68000 v1 テストで、68000 モデルの命令実装を1命令単位で検証する（Issue #1）。
-現在は段階 1（レジスタ・SR・PC・プリフェッチキュー・RAM の比較）だけを実装している。サイクル数
-（`length`）とバスアクセス（`transactions`）は読み飛ばす。
+段階 1（レジスタ・SR・PC・プリフェッチキュー・RAM の比較）と段階 2（サイクル数 `length` の比較）を
+実装している。2つは独立に判定する。バスアクセス（`transactions`）は読み飛ばす（段階 3 で扱う）。
 
 ## データ
 
@@ -15,6 +15,7 @@ SingleStepTests/680x0 の 68000 v1 テストで、68000 モデルの命令実装
   - `pc` は命令先頭（`prefetch[0]` の位置）。次にフェッチする語は `pc+4`。
   - `usp`・`ssp` は両スタックポインタの値。使用中の側は A7。
   - `initial.ram` は `pc`・`pc+2` の語を含まない（プリフェッチキューにだけある）。
+  - `length` は DTACK 即応答（ウェイトなし）での総サイクル数で、例外処理を含む。
 
 ## 実行
 
@@ -42,7 +43,9 @@ build/tests/diff/test_singlestep_68000 --data singlestep-data/68000/v1 --report 
   `prefetch_count = 2`、`prefetch_primed = true`。A7 は S ビットに応じて `ssp` か `usp`。
 - 実行: `mc68k_execute(cpu, 1)` を1回（1 呼出し = 1 ステップ。アドレスエラーも同じ呼出しで
   ディスパッチまで終わる）。
-- 比較: `d0-7`、`a0-6`、`sr`、`pc`、SP（実行後の S ビットで A7 と退避側を振り分ける）、
+- サイクル数: `mc68k_execute()` の戻り値を `length` と比べる。バスのウェイトは返さない
+  （`access_timing` を登録しない）ので、戻り値は命令と例外処理のサイクル数だけになる。
+- 状態の比較: `d0-7`、`a0-6`、`sr`、`pc`、SP（実行後の S ビットで A7 と退避側を振り分ける）、
   `prefetch` とキューの状態（`prefetch_count == 2`、`prefetch_pc == pc`、保留フォルトなし）、
   `final.ram` の各バイト、`final.ram` に無いアドレスへの書込み（`unexpected-write`）、
   `exec_state == CPU_NORMAL`。
@@ -53,21 +56,26 @@ build/tests/diff/test_singlestep_68000 --data singlestep-data/68000/v1 --report 
 
 ## 判定（回帰検出）
 
-`tests/data/cpu/singlestep_68000_baseline.csv` は既知の不合格テストの一覧（操作ごとのファイル内
-位置、範囲表記）。ctest は、一覧に無いテストが不合格になると失敗する（`NEW-FAIL`）。一覧にある
-テストが合格するようになった場合は `fixed` を表示し、成功のまま終わる。不具合を直したら
-一覧を作り直してコミットする。
+既知の不合格テストの一覧（操作ごとのファイル内位置、範囲表記）を、検査の種類ごとに持つ。
+
+- 状態: `tests/data/cpu/singlestep_68000_baseline.csv`（`--baseline`）
+- サイクル数: `tests/data/cpu/singlestep_68000_cycle_baseline.csv`（`--cycle-baseline`）
+
+ctest は、どちらかの一覧に無いテストがその検査で不合格になると失敗する（`NEW-FAIL(state)`、
+`NEW-FAIL(cycles)`）。一覧にあるテストが合格するようになった場合は `fixed` を表示し、成功の
+まま終わる。不具合を直したら一覧を作り直してコミットする。
 
 ```sh
 build/tests/diff/test_singlestep_68000 --data singlestep-data/68000/v1 --report --details 0 \
-    --write-baseline tests/data/cpu/singlestep_68000_baseline.csv
+    --write-baseline tests/data/cpu/singlestep_68000_baseline.csv \
+    --write-cycle-baseline tests/data/cpu/singlestep_68000_cycle_baseline.csv
 ```
 
-## 結果（2026-11-29 時点）
+## 段階 1 の結果（2026-11-29 時点）
 
 合格 775,268 / 1,000,060（77.52%）。全件合格の操作は 52、不合格のある操作は 72。不合格は 224,792 件。
 
-### 不一致の分類
+### 状態の不一致の分類
 
 1 件が複数の原因に当てはまる場合は、上から最初に当てはまる分類に数えた。分類は報告を読んで
 機械的に振り分けたもので、件数は概数として扱う。
@@ -111,6 +119,35 @@ build/tests/diff/test_singlestep_68000 --data singlestep-data/68000/v1 --report 
   MOVEM の `-(An)` も同様。
 - **Q4**: 同じレジスタを両方に使う `ABCD -(A5),-(A5)` などで、メモリの結果が違う。
 
+## 段階 2 の結果（2026-11-29 時点）
+
+サイクル数の合格 813,412 / 1,000,060（81.34%）。不合格は 186,648 件で、そのうち状態は一致して
+サイクル数だけが違うものが 28,653 件、状態も違うものが 157,995 件。
+
+### サイクル数の不一致の分類
+
+差は cmc68000 − 上流。判断の「不具合候補」は、上流の値が UM の命令タイミング表の一般的な値と
+一致するもの。UM の表との照合は未実施なので、修正前に一次資料で確かめる。
+
+| 記号 | 分類 | 件数 | 例（cmc68000 / 上流） | 判断 |
+|---|---|---:|---|---|
+| C1 | アドレスエラーの例外処理 | 153,332 | 差は +4、+8、+2、−2 など一定しない | 要確認（状態の T3+Q3 等と同じテスト） |
+| C2 | DIVU/DIVS の所要時間がオペランドに依存しない | 4,663 + 5,283 | `DIVU D4, D1`: 140 / 124 | cmc68000 の近似（最大値の固定） |
+| C3 | CMP/CMPA/CMPI のメモリオペランドで EA 時間が足りない | 12,799 | `CMP.b (d16, A7), D6`: 8 / 12、`CMPA.l (A3)+, A1`: 10 / 14 | 不具合候補 |
+| C4 | TAS（メモリ）が 4 多い | 6,828 | `TAS (A2)`: 18 / 14 | 不具合候補 |
+| C5 | BSET/BCHG/BCLR Dn,Dn と #,Dn がビット番号に依存しない | 1,908 | `BSET D4, D2`: 8 / 6 | 要確認（UM は最大値を示す） |
+| C6 | ADDQ.w #,An が 4 少ない（SUBQ.w は一致） | 407 | `ADDQ.w #, A2`: 4 / 8 | 不具合候補 |
+| C7 | ADDQ.l/SUBQ.l #,An が 2 多い | 731 | `ADDQ.l #, A4`: 8 / 6 | 要確認 |
+| C8 | CHK の trap | 484 | `CHK D4, D7`: 40 / 38 | 要確認 |
+| C9 | BTST Dn,#imm が 2 少ない | 138 | `BTST D3, #`: 8 / 10 | 要確認 |
+| C10 | ANDI.l #,Dn が 2 少ない | 75 | `ANDI.l #, D0`: 14 / 16 | 要確認 |
+
+- C2 の 4,663 件は状態も違う（未定義フラグ T2 と重なる）テスト、5,283 件は状態が一致するテスト。
+  上流の値は被除数・除数で変わり、cmc68000 は常に同じ値（DIVU は 140）を返す。
+- C1 の差の内訳: +4（46,135 件）、+8（32,988）、+2（30,443）、−2（25,822）、その他。
+- 状態が一致してサイクル数だけが違う 28,653 件は C2〜C10 のいずれかに入る。
+
 ## 履歴
 
 - 2026-11-29: 段階 1 を追加（Issue #1）。
+- 2026-11-29: 段階 2（サイクル数）を追加。

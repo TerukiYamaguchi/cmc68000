@@ -117,7 +117,8 @@ target_include_directories(musashi_020_record PRIVATE
 
 # SingleStepTests/680x0（68000 v1）による命令単位の検証（Issue #1）。
 # -DCMC_SINGLESTEP_TESTS=ON のときだけ追加する。データが無ければ configure を失敗させる
-# （スキップして通過させない）。判定は既知の不合格一覧に無い不合格があれば失敗（回帰検出）。
+# （スキップして通過させない）。状態（段階 1）とサイクル数（段階 2）を独立に判定し、
+# それぞれ既知の不合格一覧に無い不合格があれば失敗する（回帰検出）。
 if(CMC_SINGLESTEP_TESTS)
     set(SINGLESTEP_68000_DIR ${CMC_SINGLESTEP_DIR}/68000/v1)
     file(GLOB SINGLESTEP_68000_FILES ${SINGLESTEP_68000_DIR}/*.json.gz)
@@ -134,5 +135,6 @@ if(CMC_SINGLESTEP_TESTS)
     endif()
     add_test(NAME test_singlestep_68000
         COMMAND test_singlestep_68000 --data ${SINGLESTEP_68000_DIR}
-                --baseline ${CMAKE_SOURCE_DIR}/tests/data/cpu/singlestep_68000_baseline.csv)
+                --baseline ${CMAKE_SOURCE_DIR}/tests/data/cpu/singlestep_68000_baseline.csv
+                --cycle-baseline ${CMAKE_SOURCE_DIR}/tests/data/cpu/singlestep_68000_cycle_baseline.csv)
 endif()
