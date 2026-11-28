@@ -114,3 +114,25 @@ target_include_directories(musashi_020_record PRIVATE
     ${CMAKE_SOURCE_DIR}/src
     ${MUSASHI_DIR}
 )
+
+# SingleStepTests/680x0（68000 v1）による命令単位の検証（Issue #1）。
+# -DCMC_SINGLESTEP_TESTS=ON のときだけ追加する。データが無ければ configure を失敗させる
+# （スキップして通過させない）。判定は既知の不合格一覧に無い不合格があれば失敗（回帰検出）。
+if(CMC_SINGLESTEP_TESTS)
+    set(SINGLESTEP_68000_DIR ${CMC_SINGLESTEP_DIR}/68000/v1)
+    file(GLOB SINGLESTEP_68000_FILES ${SINGLESTEP_68000_DIR}/*.json.gz)
+    if(NOT SINGLESTEP_68000_FILES)
+        message(FATAL_ERROR "CMC_SINGLESTEP_TESTS=ON だが ${SINGLESTEP_68000_DIR} に *.json.gz が無い。"
+                            "scripts/fetch_singlestep.sh を実行してください")
+    endif()
+    find_package(ZLIB REQUIRED)
+    add_executable(test_singlestep_68000 singlestep_68000.c singlestep_json.c)
+    target_link_libraries(test_singlestep_68000 mc68000 ZLIB::ZLIB)
+    target_include_directories(test_singlestep_68000 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    if(NOT MSVC)
+        target_compile_options(test_singlestep_68000 PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME test_singlestep_68000
+        COMMAND test_singlestep_68000 --data ${SINGLESTEP_68000_DIR}
+                --baseline ${CMAKE_SOURCE_DIR}/tests/data/cpu/singlestep_68000_baseline.csv)
+endif()

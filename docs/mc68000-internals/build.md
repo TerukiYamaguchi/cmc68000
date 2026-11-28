@@ -45,6 +45,21 @@ ctest --test-dir build --output-on-failure -R '^test_68010$'
 
 公開文書中の C コード例は、対象ヘッダとリンク設定を使って警告なしでコンパイルできる状態を維持する。
 
+### SingleStepTests（opt-in）
+
+SingleStepTests/680x0 の 68000 v1 テスト（約 100 万件）による命令単位の検証は、データが大きいので
+既定では構成しない。データを取得してから `CMC_SINGLESTEP_TESTS` を有効にする。zlib が必要。
+
+```sh
+scripts/fetch_singlestep.sh            # singlestep-data/ へ取得し sha256 を照合する
+cmake -S . -B build -DCMC_SINGLESTEP_TESTS=ON
+cmake --build build
+ctest --test-dir build --output-on-failure -R '^test_singlestep_68000$'
+```
+
+有効にしてデータが無い場合、configure は失敗する。手順・判定・不一致の分類は
+[reference/singlestep_68000.md](reference/singlestep_68000.md) を参照。
+
 ## PGO（プロファイル最適化）
 
 PGO（Profile-Guided Optimization）は、実際に実行したときの分岐の偏りや関数の呼び出し頻度をコンパイラに

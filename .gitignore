@@ -73,3 +73,6 @@ __pycache__/
 # 個人環境の調査資料・引継ぎ・参照資料は独立した local/ リポジトリで管理する。
 /local/
 Testing/
+
+# SingleStepTests のテストデータ（scripts/fetch_singlestep.sh の取得先。Issue #1）
+/singlestep-data/

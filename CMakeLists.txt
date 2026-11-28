@@ -164,6 +164,12 @@ else()
     target_compile_options(mc68000 PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# SingleStepTests/680x0（68000 v1）による命令単位の検証（Issue #1）。データが大きいので opt-in。
+# データは scripts/fetch_singlestep.sh で取得する（リポジトリには入れない）。
+option(CMC_SINGLESTEP_TESTS "SingleStepTests 68000 v1 による検証を ctest に加える" OFF)
+set(CMC_SINGLESTEP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/singlestep-data" CACHE PATH
+    "scripts/fetch_singlestep.sh の取得先（68000/v1/*.json.gz を含むディレクトリ）")
+
 # サブモジュールとして使われる場合はテストをビルドしない
 if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
     enable_testing()
