@@ -1,8 +1,8 @@
 # SingleStepTests 68000 v1 による検証
 
 SingleStepTests/680x0 の 68000 v1 テストで、68000 モデルの命令実装を1命令単位で検証する（Issue #1）。
-段階 1（レジスタ・SR・PC・プリフェッチキュー・RAM の比較）と段階 2（サイクル数 `length` の比較）を
-実装している。2つは独立に判定する。バスアクセス（`transactions`）は読み飛ばす（段階 3 で扱う）。
+段階 1（レジスタ・SR・PC・プリフェッチキュー・RAM の比較）、段階 2（サイクル数 `length` の比較）、
+段階 3（バスアクセス `transactions` の比較）を実装している。3つは独立に判定する。
 
 ## データ
 
@@ -16,6 +16,11 @@ SingleStepTests/680x0 の 68000 v1 テストで、68000 モデルの命令実装
   - `usp`・`ssp` は両スタックポインタの値。使用中の側は A7。
   - `initial.ram` は `pc`・`pc+2` の語を含まない（プリフェッチキューにだけある）。
   - `length` は DTACK 即応答（ウェイトなし）での総サイクル数で、例外処理を含む。
+  - `transactions` の要素は `["r"|"w"|"t", サイクル数, fc, addr, ".b"|".w", 値]` か
+    `["n", サイクル数]`（アイドル）。`r`/`w` は常に 4 サイクル、`t`（TAS の RMW）は 10 サイクル。
+    サイクル数の合計は全件で `length` に一致する。long は 2 回の `.w` に分かれ、その順序は命令による
+    （例外フレームは PC 下位語 → SR → PC 上位語の順に積む）。`t` の値は書き込んだ値。
+    アドレスエラーになったアクセスは載らない。
 
 ## 実行
 
@@ -43,13 +48,21 @@ build/tests/diff/test_singlestep_68000 --data singlestep-data/68000/v1 --report 
   `prefetch_count = 2`、`prefetch_primed = true`。A7 は S ビットに応じて `ssp` か `usp`。
 - 実行: `mc68k_execute(cpu, 1)` を1回（1 呼出し = 1 ステップ。アドレスエラーも同じ呼出しで
   ディスパッチまで終わる）。
-- サイクル数: `mc68k_execute()` の戻り値を `length` と比べる。バスのウェイトは返さない
-  （`access_timing` を登録しない）ので、戻り値は命令と例外処理のサイクル数だけになる。
+- サイクル数: `mc68k_execute()` の戻り値を `length` と比べる。`access_timing` はウェイト 0 を
+  返すので、戻り値は命令と例外処理のサイクル数だけになる。
 - 状態の比較: `d0-7`、`a0-6`、`sr`、`pc`、SP（実行後の S ビットで A7 と退避側を振り分ける）、
   `prefetch` とキューの状態（`prefetch_count == 2`、`prefetch_pc == pc`、保留フォルトなし）、
   `final.ram` の各バイト、`final.ram` に無いアドレスへの書込み（`unexpected-write`）、
   `exec_state == CPU_NORMAL`。
-- メモリ: 16MB 配列を 24 bit でマスクして使う。ページ表は登録しない。
+- バスアクセス: `read_*`/`write_*` のコールバックで種別・アドレス・サイズ・値を記録し、直後に
+  呼ばれる `access_timing` で FC を付ける（直前の記録と食い違えばハーネスのエラーとして不合格）。
+  `mc68k_reset()` のベクタ読出しは記録から除く。比較の前に上流の形式へそろえる: long は
+  上位語 → 下位語の 2 件の `.w` に分け、rmw の読出しと直後の同じアドレスへの rmw 書込みの組は
+  `t` 1 件にする。上流の `n` は除き、各アクセスのサイクル数も比べない（総サイクルは段階 2）。
+  `(種別, fc, addr, サイズ, 値)` の列を順序も含めて比べ、集まりが同じで順序だけ違うものは
+  `bus-order-only` として別に数える（判定は緩めない）。
+- メモリ: 16MB 配列を 24 bit でマスクして使う。ページ表は登録しない（ヒットしたアクセスは
+  コールバックを通らず記録できないため）。
 - 未定義フラグ: PRM で未定義の CCR ビット（ABCD/SBCD/NBCD の N・V、CHK の N・Z・V・C、
   DIVS/DIVU の N・Z・V）だけが違う不一致は `undefined-flags-only` として別に数える。
   判定は緩めない（不合格のまま）。
@@ -60,15 +73,17 @@ build/tests/diff/test_singlestep_68000 --data singlestep-data/68000/v1 --report 
 
 - 状態: `tests/data/cpu/singlestep_68000_baseline.csv`（`--baseline`）
 - サイクル数: `tests/data/cpu/singlestep_68000_cycle_baseline.csv`（`--cycle-baseline`）
+- バスアクセス: `tests/data/cpu/singlestep_68000_bus_baseline.csv`（`--bus-baseline`）
 
-ctest は、どちらかの一覧に無いテストがその検査で不合格になると失敗する（`NEW-FAIL(state)`、
-`NEW-FAIL(cycles)`）。一覧にあるテストが合格するようになった場合は `fixed` を表示し、成功の
+ctest は、いずれかの一覧に無いテストがその検査で不合格になると失敗する（`NEW-FAIL(state)`、
+`NEW-FAIL(cycles)`、`NEW-FAIL(bus)`）。一覧にあるテストが合格するようになった場合は `fixed` を表示し、成功の
 まま終わる。不具合を直したら一覧を作り直してコミットする。
 
 ```sh
 build/tests/diff/test_singlestep_68000 --data singlestep-data/68000/v1 --report --details 0 \
     --write-baseline tests/data/cpu/singlestep_68000_baseline.csv \
-    --write-cycle-baseline tests/data/cpu/singlestep_68000_cycle_baseline.csv
+    --write-cycle-baseline tests/data/cpu/singlestep_68000_cycle_baseline.csv \
+    --write-bus-baseline tests/data/cpu/singlestep_68000_bus_baseline.csv
 ```
 
 ## 段階 1 の結果（2026-11-29 時点）
@@ -147,7 +162,51 @@ build/tests/diff/test_singlestep_68000 --data singlestep-data/68000/v1 --report 
 - C1 の差の内訳: +4（46,135 件）、+8（32,988）、+2（30,443）、−2（25,822）、その他。
 - 状態が一致してサイクル数だけが違う 28,653 件は C2〜C10 のいずれかに入る。
 
+## 段階 3 の結果（2026-11-29 時点）
+
+バスアクセスの合格 603,409 / 1,000,060（60.34%）。不合格は 396,651 件で、そのうち集まりは同じで
+順序だけが違うもの（`bus-order-only`）が 200,788 件。
+
+### バスアクセスの不一致の分類
+
+一時的なダンプ（期待列と実際の列）を機械的に振り分けた。順序だけの違いは O、アクセスの集まりが
+違うものは S とした。
+
+| 記号 | 分類 | 件数 | 主な操作 | 判断 |
+|---|---|---:|---|---|
+| O1 | 書込みどうしの順序（読出しの位置は同じ） | 8,596 | TRAP, MOVEM.l | 要確認 |
+| O2 | 最後の書込みと命令末尾のプリフェッチの前後 | 181,859 | RMW 系全般（ADD/SUB/AND/OR/EOR/NOT/NEG/NEGX/CLR/Scc/BCHG/BCLR/BSET/NBCD/ABCD/SBCD/ADDX/SUBX のメモリ宛先）、PEA, JSR, MOVEfromSR | 要確認 |
+| O3 | 読出しの順序 | 10,333 | RTE, RTR, ADDX.l/SUBX.l | 要確認 |
+| S1 | 書込み値の違い（アドレスは同じ） | 171,375 | MOVE, RTS, RTE, RTR, BSR, MOVEM ほか | 状態の不一致に由来 |
+| S2 | cmc68000 がプリフェッチ読出しを1回出さない | 14,008 | MOVEtoCCR, CHK, TRAPV, MOVE | 要確認 |
+| S3 | JSR がアドレスエラーの前に戻り番地を積む | 3,882 | JSR | 状態の B2 と同じ |
+| S4 | データ読出しのアドレス・値の違い | 3,085 | ADDX/SUBX, ABCD, SBCD | 状態の Q2・Q4 と同じ |
+| S5 | cmc68000 が余分なプリフェッチ読出しを出す | 2,637 | JMP, MOVE | 要確認 |
+| S6 | 例外フレームの書込み位置の違い | 876 | ADDX/SUBX の -(A7) | 状態の B2 と同じ |
+
+各分類の詳細:
+
+- **O1**: 例外フレームは、上流が PC 下位語 → SR → PC 上位語の順に積む（例 `4e44 [TRAP Q] 1`:
+  `w 7FE, w 7FA, w 7FC`）。cmc68000 は PC を long 1 回（上位語 → 下位語）、続けて SR を書く。
+  `MOVEM.l` の `-(An)` は、上流が各レジスタを下位語 → 上位語の順に書く。cmc68000 は long 1 回で
+  書くので、語の順序をバスのコールバックから表せない。
+- **O2**: 上流は命令末尾のプリフェッチ読出しを、最後の書込みより先に行う（例 `cd0d [ABCD -(A5),
+  -(A6)] 1`: `r, r, r6 C04, w`）。cmc68000 は書込みの後にプリフェッチする。
+- **O3**: RTE/RTR はスタックから読む語の順序、`ADDX.l`/`SUBX.l -(An)` は上流が下位語 → 上位語の
+  順に読む。
+- **S1**: 大半はアドレスエラーのフレームの内容（状態の T3・Q3）と、状態の不一致による書込み値の違い。
+  例外フレームの書込み順序の違いもこの中に含まれる（値が違うものは S1 に数えた）。
+- **S2**: MOVE to CCR のメモリ形式は、上流が `pc+2` を読み直してから `pc+4` を読む
+  （例 `44d5 [MOVEtoCCR (A5)] 2`）。CHK/TRAPV の trap は、上流が例外処理の前に `pc+4` を読む
+  （例 `4e76 [TRAPV] 3`）。サイクル数の C8 と関係する可能性がある。
+- **S5**: 奇数番地への JMP で、cmc68000 はアドレスエラーの前にプリフェッチ読出しを1回出す
+  （例 `4efb [JMP (d8, PC, Xn)] 4`）。上流は出さない。
+
+段階 3 の範囲外: アイドル（`n`）の位置と各アクセスのサイクル数。コアはバスサイクルごとの時刻を
+持たないため比べない。
+
 ## 履歴
 
 - 2026-11-29: 段階 1 を追加（Issue #1）。
 - 2026-11-29: 段階 2（サイクル数）を追加。
+- 2026-11-29: 段階 3（バスアクセス）を追加。`access_timing` を登録した（ウェイト 0）。

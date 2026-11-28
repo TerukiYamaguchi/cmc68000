@@ -1,13 +1,16 @@
 /*
- * singlestep_68000.c — SingleStepTests/680x0（68000 v1）による命令単位の検証（Issue #1 段階 1・2）
+ * singlestep_68000.c — SingleStepTests/680x0（68000 v1）による命令単位の検証（Issue #1 段階 1〜3）
  *
  * 各テストの initial 状態をコアへ注入し、mc68k_execute(cpu, 1) で1命令だけ実行して、
- * 次の2種類を独立に検査する。
+ * 次の3種類を独立に検査する。
  *   状態（段階 1）: final 状態（レジスタ、SR、PC、プリフェッチキュー、RAM）との一致
  *   サイクル数（段階 2）: mc68k_execute の戻り値と length の一致
+ *   バスアクセス（段階 3）: transactions のうち r/w/t の列（種別、FC、アドレス、サイズ、値）の
+ *     順序を含めた一致。アイドル（n）と各アクセスのサイクル数は比べない。
  *
  *   test_singlestep_68000 --data DIR [--baseline FILE] [--write-baseline FILE]
  *                         [--cycle-baseline FILE] [--write-cycle-baseline FILE]
+ *                         [--bus-baseline FILE] [--write-bus-baseline FILE]
  *                         [--report] [--details N] [--only OP]
  *
  *   --data DIR                   68000/v1 の *.json.gz があるディレクトリ
@@ -15,6 +18,8 @@
  *   --write-baseline FILE        今回の状態の不合格テスト一覧を FILE へ書く
  *   --cycle-baseline FILE        サイクル数の既知の不合格テスト一覧（扱いは --baseline と同じ）
  *   --write-cycle-baseline FILE  今回のサイクル数の不合格テスト一覧を FILE へ書く
+ *   --bus-baseline FILE          バスアクセスの既知の不合格テスト一覧（扱いは --baseline と同じ）
+ *   --write-bus-baseline FILE    今回のバスアクセスの不合格テスト一覧を FILE へ書く
  *   --report               判定しない（全件を報告して 0 で終了する。入力エラーは除く）
  *   --details N            操作ごとに表示する不一致の詳細件数（既定 3）
  *   --only OP              指定した操作（ファイル名から .json.gz を除いたもの）だけ実行する
@@ -24,6 +29,13 @@
  *   usp/ssp はそれぞれのスタックポインタの値で、使用中の側は A7 に相当する。
  *   initial の ram には pc と pc+2 の語が含まれない（プリフェッチキューにだけある）。
  *   length は DTACK 即応答（ウェイトなし）での総サイクル数。例外処理を含む。
+ *   transactions は ["r"|"w"|"t", cycles, fc, addr, ".b"|".w", value] か ["n", cycles]。
+ *     long は2回の .w に分かれる（順序は命令による）。t は TAS の RMW で、値は書き込んだ値。
+ *     アドレスエラーになったアクセスは載らない。
+ *
+ * コアのバスアクセスは、read_* / write_* のコールバックで値を記録し、直後に呼ばれる
+ * access_timing で FC を付ける。比較の前に上流の形式へそろえる（long は上位語→下位語の
+ * 2件の .w に分け、rmw の読出しと同じアドレスへの書込みの組は t 1件にする）。
  *
  * 公開 API には全レジスタとプリフェッチキューを設定する手段が無いので、tests/cpu の試験と同じく
  * cpu/cpu_internal.h を include してフィールドへ直接書く。
@@ -54,6 +66,8 @@
 #define MAX_RAM_ENTRIES 256  /* 1テストの ram 配列の上限（実データは数十件） */
 #define MAX_TOUCHED     4096 /* 1テストで初期化・書込みするバイト数の上限 */
 #define MAX_TESTS       16384 /* 1ファイルのテスト数の上限（実データは 8,065 件） */
+#define MAX_BUS         256   /* 1テストのバスアクセス数の上限（語単位。実データは数十件） */
+#define FC_UNSET        0xFFu /* access_timing でまだ FC が付いていない */
 #define NAME_MAX_LEN    128
 #define OP_MAX_LEN      64
 #define DETAIL_MAX_LEN  1024
@@ -82,11 +96,24 @@ typedef struct {
     uint8_t ram_val[MAX_RAM_ENTRIES];
 } ss_state_t;
 
+/* バスアクセス1件（上流の形式にそろえたもの）。 */
+typedef enum { BUS_READ = 'r', BUS_WRITE = 'w', BUS_TAS = 't' } ss_bus_kind_t;
+
+typedef struct {
+    uint8_t kind; /* ss_bus_kind_t */
+    uint8_t fc;
+    uint8_t size; /* 1 または 2 */
+    uint32_t addr;
+    uint32_t value;
+} ss_bus_t;
+
 typedef struct {
     char name[NAME_MAX_LEN];
     ss_state_t initial;
     ss_state_t final;
     uint32_t length; /* 総サイクル数 */
+    size_t bus_count;
+    ss_bus_t bus[MAX_BUS]; /* transactions のうち n を除いたもの */
 } ss_test_t;
 
 /* ================================================================== */
@@ -134,15 +161,51 @@ static void mem_clear_touched(void) {
     g_overflow = false;
 }
 
+/* コアが発行したバスサイクルの記録（コールバック1回 = 1件。long は分けない）。 */
+typedef struct {
+    bool read;
+    bool rmw;
+    uint8_t size; /* 1 / 2 / 4 */
+    uint8_t fc;   /* access_timing で付ける。付くまでは FC_UNSET */
+    uint32_t addr;
+    uint32_t value;
+} ss_core_bus_t;
+
+static ss_core_bus_t g_core_bus[MAX_BUS];
+static size_t g_core_bus_count;
+/* 記録の不整合（容量超過、access_timing と直前のコールバックの食い違い）。内容は文言で残す。 */
+static const char *g_bus_harness_error;
+
+static void bus_harness_fail(const char *what) {
+    if (!g_bus_harness_error)
+        g_bus_harness_error = what;
+}
+
+static void bus_log_clear(void) {
+    g_core_bus_count = 0;
+    g_bus_harness_error = NULL;
+}
+
+static void bus_log(bool read, uint8_t size, uint32_t addr, uint32_t value) {
+    if (g_core_bus_count >= MAX_BUS) {
+        bus_harness_fail("bus log overflow");
+        return;
+    }
+    g_core_bus[g_core_bus_count++] = (ss_core_bus_t){
+        .read = read, .size = size, .fc = FC_UNSET, .addr = addr & ADDR_MASK, .value = value};
+}
+
 static bool bus_read_byte(void *ctx, uint32_t addr, uint8_t *out) {
     (void)ctx;
     *out = mem_peek(addr);
+    bus_log(true, 1, addr, *out);
     return true;
 }
 
 static bool bus_read_word(void *ctx, uint32_t addr, uint16_t *out) {
     (void)ctx;
     *out = (uint16_t)((mem_peek(addr) << 8) | mem_peek(addr + 1));
+    bus_log(true, 2, addr, *out);
     return true;
 }
 
@@ -150,12 +213,14 @@ static bool bus_read_long(void *ctx, uint32_t addr, uint32_t *out) {
     (void)ctx;
     *out = ((uint32_t)mem_peek(addr) << 24) | ((uint32_t)mem_peek(addr + 1) << 16) |
            ((uint32_t)mem_peek(addr + 2) << 8) | mem_peek(addr + 3);
+    bus_log(true, 4, addr, *out);
     return true;
 }
 
 static bool bus_write_byte(void *ctx, uint32_t addr, uint8_t val) {
     (void)ctx;
     mem_bus_write(addr, val);
+    bus_log(false, 1, addr, val);
     return true;
 }
 
@@ -163,6 +228,7 @@ static bool bus_write_word(void *ctx, uint32_t addr, uint16_t val) {
     (void)ctx;
     mem_bus_write(addr, (uint8_t)(val >> 8));
     mem_bus_write(addr + 1, (uint8_t)val);
+    bus_log(false, 2, addr, val);
     return true;
 }
 
@@ -172,7 +238,29 @@ static bool bus_write_long(void *ctx, uint32_t addr, uint32_t val) {
     mem_bus_write(addr + 1, (uint8_t)(val >> 16));
     mem_bus_write(addr + 2, (uint8_t)(val >> 8));
     mem_bus_write(addr + 3, (uint8_t)val);
+    bus_log(false, 4, addr, val);
     return true;
+}
+
+/* コアは read_* / write_* を呼んだ直後に access_timing を呼ぶ。直前の1件と同じアクセスで
+ * あることを確かめてから FC を付ける。 */
+static void bus_access_timing(void *ctx, const mc68k_bus_access_t *access,
+                              mc68k_bus_timing_t *out) {
+    (void)ctx;
+    out->wait_cycles = 0;
+    out->cacheable = false;
+    if (g_core_bus_count == 0) {
+        bus_harness_fail("access_timing without bus callback");
+        return;
+    }
+    ss_core_bus_t *e = &g_core_bus[g_core_bus_count - 1];
+    if (e->fc != FC_UNSET || e->read != access->read || e->size != access->size ||
+        e->addr != (access->physical & ADDR_MASK)) {
+        bus_harness_fail("access_timing does not match the last bus callback");
+        return;
+    }
+    e->fc = access->fc;
+    e->rmw = access->rmw;
 }
 
 /* ページ表は登録しない（ヒットしたアクセスはコールバックを通らず、書込みを記録できないため）。 */
@@ -185,6 +273,7 @@ static mc68k_bus_t make_bus(void) {
     bus.write_byte = bus_write_byte;
     bus.write_word = bus_write_word;
     bus.write_long = bus_write_long;
+    bus.access_timing = bus_access_timing;
     return bus;
 }
 
@@ -274,11 +363,57 @@ static bool parse_state(ssj_parser_t *ps, ss_state_t *st) {
     return true;
 }
 
-/* テスト1件を読む。transactions は段階 3 まで使わないので読み飛ばす。 */
+/* transactions の要素1件を読む。n（アイドル）は読み捨て、それ以外は t->bus へ足す。 */
+static bool parse_transaction(ssj_parser_t *ps, ss_test_t *t) {
+    char kind[4], size[4];
+    uint32_t cycles, fc, addr, value;
+    if (!ssj_expect(ps, '[') || !ssj_string(ps, kind, sizeof(kind)) || !ssj_expect(ps, ',') ||
+        !ssj_u32(ps, &cycles))
+        return false;
+    if (strcmp(kind, "n") == 0)
+        return ssj_expect(ps, ']');
+    if (strcmp(kind, "r") != 0 && strcmp(kind, "w") != 0 && strcmp(kind, "t") != 0)
+        return ssj_fail(ps, "unknown transaction kind");
+    if (!ssj_expect(ps, ',') || !ssj_u32(ps, &fc) || !ssj_expect(ps, ',') ||
+        !ssj_u32(ps, &addr) || !ssj_expect(ps, ',') || !ssj_string(ps, size, sizeof(size)) ||
+        !ssj_expect(ps, ',') || !ssj_u32(ps, &value) || !ssj_expect(ps, ']'))
+        return false;
+    uint8_t nbytes;
+    if (strcmp(size, ".b") == 0)
+        nbytes = 1;
+    else if (strcmp(size, ".w") == 0)
+        nbytes = 2;
+    else
+        return ssj_fail(ps, "unknown transaction size");
+    if (fc > 7u || value > (nbytes == 1 ? 0xFFu : 0xFFFFu))
+        return ssj_fail(ps, "transaction fc/value out of range");
+    if (t->bus_count >= MAX_BUS)
+        return ssj_fail(ps, "too many transactions");
+    t->bus[t->bus_count++] = (ss_bus_t){.kind = (uint8_t)kind[0],
+                                        .fc = (uint8_t)fc,
+                                        .size = nbytes,
+                                        .addr = addr & ADDR_MASK,
+                                        .value = value};
+    return true;
+}
+
+static bool parse_transactions(ssj_parser_t *ps, ss_test_t *t) {
+    if (!ssj_expect(ps, '['))
+        return false;
+    t->bus_count = 0;
+    bool first = true;
+    while (ssj_next_element(ps, ']', &first))
+        if (!parse_transaction(ps, t))
+            return false;
+    return !ps->failed;
+}
+
+/* テスト1件を読む。 */
 static bool parse_test(ssj_parser_t *ps, ss_test_t *t) {
     if (!ssj_expect(ps, '{'))
         return false;
     bool has_name = false, has_initial = false, has_final = false, has_length = false;
+    bool has_transactions = false;
     bool first = true;
     while (ssj_next_element(ps, '}', &first)) {
         char key[32];
@@ -297,6 +432,9 @@ static bool parse_test(ssj_parser_t *ps, ss_test_t *t) {
         } else if (strcmp(key, "length") == 0) {
             ok = ssj_u32(ps, &t->length);
             has_length = true;
+        } else if (strcmp(key, "transactions") == 0) {
+            ok = parse_transactions(ps, t);
+            has_transactions = true;
         } else {
             ok = ssj_skip_value(ps);
         }
@@ -305,8 +443,8 @@ static bool parse_test(ssj_parser_t *ps, ss_test_t *t) {
     }
     if (ps->failed)
         return false;
-    if (!has_name || !has_initial || !has_final || !has_length)
-        return ssj_fail(ps, "test is missing name/initial/final/length");
+    if (!has_name || !has_initial || !has_final || !has_length || !has_transactions)
+        return ssj_fail(ps, "test is missing name/initial/final/length/transactions");
     return true;
 }
 
@@ -371,6 +509,7 @@ static void inject_state(mc68k_state_t *cpu, const ss_state_t *st) {
     mem_clear_touched();
     /* reset はベクタ 0/4 を読むだけなので、RAM を置く前に行う。 */
     mc68k_reset(cpu);
+    bus_log_clear(); /* リセットベクタの読出しは比較しない */
     for (size_t i = 0; i < st->ram_count; i++)
         mem_poke(st->ram_addr[i], st->ram_val[i]);
 
@@ -400,6 +539,8 @@ typedef struct {
     uint32_t sr_diff; /* SR の不一致ビット */
     bool other_diff;  /* SR 以外の状態の不一致 */
     bool cycles_diff; /* サイクル数の不一致（状態とは別に判定する） */
+    bool bus_diff;    /* バスアクセスの不一致（状態とは別に判定する） */
+    bool bus_order_only; /* バスアクセスの集まりは同じで、順序だけが違う */
 } ss_diff_t;
 
 static void diff_add(ss_diff_t *df, const char *fmt, ...) {
@@ -480,7 +621,118 @@ static void compare_ram(const ss_state_t *fin, ss_diff_t *df) {
         g_expected_mark[g_written[i]] = 0;
 }
 
-/* 1件実行して比較する。結果は df に入る（状態の一致は state_ok()、サイクル数は cycles_diff）。 */
+static void bus_push(ss_bus_t *out, size_t *count, ss_bus_t e) {
+    if (*count >= MAX_BUS) {
+        bus_harness_fail("normalized bus log overflow");
+        return;
+    }
+    out[(*count)++] = e;
+}
+
+/* コアの記録を上流の形式へそろえる。long は上位語→下位語の2件の .w に分け、rmw の読出しと
+ * 直後の同じアドレスへの rmw 書込みの組は t 1件（値は書き込んだ値）にする。 */
+static size_t bus_normalize(ss_bus_t *out) {
+    size_t count = 0;
+    for (size_t i = 0; i < g_core_bus_count; i++) {
+        const ss_core_bus_t *e = &g_core_bus[i];
+        if (e->fc == FC_UNSET) {
+            bus_harness_fail("bus callback without access_timing");
+            continue;
+        }
+        const uint8_t kind = e->read ? BUS_READ : BUS_WRITE;
+        if (e->rmw && e->read && i + 1 < g_core_bus_count) {
+            const ss_core_bus_t *w = &g_core_bus[i + 1];
+            if (w->rmw && !w->read && w->addr == e->addr && w->size == e->size &&
+                w->fc != FC_UNSET && e->size != 4) {
+                bus_push(out, &count,
+                         (ss_bus_t){BUS_TAS, w->fc, w->size, w->addr, w->value});
+                i++;
+                continue;
+            }
+        }
+        if (e->size == 4) {
+            bus_push(out, &count, (ss_bus_t){kind, e->fc, 2, e->addr, e->value >> 16});
+            bus_push(out, &count,
+                     (ss_bus_t){kind, e->fc, 2, (e->addr + 2u) & ADDR_MASK, e->value & 0xFFFFu});
+        } else {
+            bus_push(out, &count, (ss_bus_t){kind, e->fc, e->size, e->addr, e->value});
+        }
+    }
+    return count;
+}
+
+static bool bus_equal(const ss_bus_t *a, const ss_bus_t *b) {
+    return a->kind == b->kind && a->fc == b->fc && a->size == b->size && a->addr == b->addr &&
+           a->value == b->value;
+}
+
+static int bus_cmp(const void *pa, const void *pb) {
+    const ss_bus_t *a = pa, *b = pb;
+    if (a->addr != b->addr)
+        return a->addr < b->addr ? -1 : 1;
+    if (a->kind != b->kind)
+        return a->kind < b->kind ? -1 : 1;
+    if (a->fc != b->fc)
+        return a->fc < b->fc ? -1 : 1;
+    if (a->size != b->size)
+        return a->size < b->size ? -1 : 1;
+    if (a->value != b->value)
+        return a->value < b->value ? -1 : 1;
+    return 0;
+}
+
+/* 順序を無視すれば一致するか（並べ替えて比べる）。件数は等しいこと。 */
+static bool bus_same_multiset(const ss_bus_t *a, const ss_bus_t *b, size_t count) {
+    static ss_bus_t sa[MAX_BUS], sb[MAX_BUS];
+    memcpy(sa, a, count * sizeof(*a));
+    memcpy(sb, b, count * sizeof(*b));
+    qsort(sa, count, sizeof(*sa), bus_cmp);
+    qsort(sb, count, sizeof(*sb), bus_cmp);
+    for (size_t i = 0; i < count; i++)
+        if (!bus_equal(&sa[i], &sb[i]))
+            return false;
+    return true;
+}
+
+/* "r5:00ABCD.w=1234" の形で書く。e が NULL なら "-"。 */
+static void bus_format(char *buf, size_t cap, const ss_bus_t *e) {
+    if (!e) {
+        snprintf(buf, cap, "-");
+        return;
+    }
+    snprintf(buf, cap, "%c%u:%06" PRIX32 ".%c=%0*" PRIX32, (char)e->kind, (unsigned)e->fc, e->addr,
+             e->size == 1 ? 'b' : 'w', e->size * 2, e->value);
+}
+
+#define BUS_TEXT_MAX 32
+
+static void compare_bus(const ss_test_t *t, ss_diff_t *df) {
+    static ss_bus_t actual[MAX_BUS];
+    const size_t n = bus_normalize(actual);
+    if (g_bus_harness_error) {
+        df->bus_diff = true;
+        diff_add(df, " (harness: %s)", g_bus_harness_error);
+        return;
+    }
+    size_t i = 0;
+    while (i < n && i < t->bus_count && bus_equal(&actual[i], &t->bus[i]))
+        i++;
+    if (i == n && i == t->bus_count)
+        return;
+    df->bus_diff = true;
+    df->bus_order_only = n == t->bus_count && bus_same_multiset(actual, t->bus, n);
+    char got[BUS_TEXT_MAX], exp[BUS_TEXT_MAX];
+    bus_format(got, sizeof(got), i < n ? &actual[i] : NULL);
+    bus_format(exp, sizeof(exp), i < t->bus_count ? &t->bus[i] : NULL);
+    diff_add(df, " bus[%zu]=%s(exp %s)", i, got, exp);
+    if (n != t->bus_count)
+        diff_add(df, " bus-count=%zu(exp %zu)", n, t->bus_count);
+    if (df->bus_order_only)
+        diff_add(df, " (bus order only)");
+}
+
+/* 1件実行して比較する。結果は df に入る（状態の一致は state_ok()、サイクル数は cycles_diff、
+ * バスアクセスは bus_diff）。 */
 static void run_test(mc68k_state_t *cpu, const ss_test_t *t, ss_diff_t *df) {
     memset(df, 0, sizeof(*df));
     inject_state(cpu, &t->initial);
@@ -492,6 +744,7 @@ static void run_test(mc68k_state_t *cpu, const ss_test_t *t, ss_diff_t *df) {
     compare_regs(cpu, &t->final, df);
     compare_prefetch(cpu, &t->final, df);
     compare_ram(&t->final, df);
+    compare_bus(t, df);
     if (cpu->exec_state != CPU_NORMAL) {
         df->other_diff = true;
         diff_add(df, " exec_state=%d", (int)cpu->exec_state);
@@ -723,7 +976,7 @@ static bool write_baseline(const char *path, const ss_failsets_t *fs, const char
 /* ================================================================== */
 
 /* 独立に判定する検査の種類。それぞれに基準値と不合格一覧を持つ。 */
-typedef enum { CHECK_STATE, CHECK_CYCLES, CHECK_COUNT } ss_check_kind_t;
+typedef enum { CHECK_STATE, CHECK_CYCLES, CHECK_BUS, CHECK_COUNT } ss_check_kind_t;
 
 typedef struct {
     const char *label;              /* 出力の見出し */
@@ -740,6 +993,13 @@ typedef struct {
     bool report;
     int details;
 } ss_options_t;
+
+/* 判定とは別に数える件数（不一致の分類材料）。 */
+typedef struct {
+    uint64_t total;
+    uint64_t undef_only;     /* 状態の不一致が、PRM で未定義のフラグだけ */
+    uint64_t bus_order_only; /* バスアクセスの不一致が、順序だけ */
+} ss_counts_t;
 
 /* 不一致の詳細1件。操作の集計行の後にまとめて表示する。 */
 typedef struct {
@@ -790,15 +1050,17 @@ static double percent(uint64_t passed, uint64_t total) {
     return total ? 100.0 * (double)passed / (double)total : 0.0;
 }
 
-static void print_op_summary(const char *op, uint64_t total, uint64_t undef_only,
+static void print_op_summary(const char *op, const ss_counts_t *counts,
                              const ss_op_check_t oc[CHECK_COUNT], const uint64_t fixed[CHECK_COUNT],
                              const ss_check_t checks[CHECK_COUNT]) {
     printf("%-14s", op);
     for (int k = 0; k < CHECK_COUNT; k++)
-        printf("  %s %5" PRIu64 "/%5" PRIu64 " (%6.2f%%)", checks[k].label, oc[k].passed, total,
-               percent(oc[k].passed, total));
-    if (undef_only)
-        printf("  undefined-flags-only=%" PRIu64, undef_only);
+        printf("  %s %5" PRIu64 "/%5" PRIu64 " (%6.2f%%)", checks[k].label, oc[k].passed,
+               counts->total, percent(oc[k].passed, counts->total));
+    if (counts->undef_only)
+        printf("  undefined-flags-only=%" PRIu64, counts->undef_only);
+    if (counts->bus_order_only)
+        printf("  bus-order-only=%" PRIu64, counts->bus_order_only);
     for (int k = 0; k < CHECK_COUNT; k++) {
         if (oc[k].regressions)
             printf("  NEW-FAIL(%s)=%" PRIu64, checks[k].label, oc[k].regressions);
@@ -811,7 +1073,7 @@ static void print_op_summary(const char *op, uint64_t total, uint64_t undef_only
 /* 1ファイル分を実行する。入力エラーなら false。 */
 static bool run_op_file(mc68k_state_t *cpu, const char *path, const char *op,
                         const ss_options_t *opt, ss_check_t checks[CHECK_COUNT],
-                        uint64_t *total_out, uint64_t *undef_only_out) {
+                        ss_counts_t *counts_out) {
     ss_op_check_t oc[CHECK_COUNT];
     memset(oc, 0, sizeof(oc));
     for (int k = 0; k < CHECK_COUNT; k++) {
@@ -839,7 +1101,7 @@ static bool run_op_file(mc68k_state_t *cpu, const char *path, const char *op,
     ssj_parser_t ps;
     ssj_init(&ps, text, len);
     const uint32_t mask = undefined_ccr_mask(op);
-    uint64_t total = 0, undef_only = 0;
+    ss_counts_t counts = {0};
     int shown = 0;
     bool first = true;
     bool ok = ssj_expect(&ps, '[');
@@ -848,21 +1110,25 @@ static bool run_op_file(mc68k_state_t *cpu, const char *path, const char *op,
             ok = false;
             break;
         }
-        if (total >= MAX_TESTS) {
+        if (counts.total >= MAX_TESTS) {
             ok = ssj_fail(&ps, "too many tests in file");
             break;
         }
-        const uint32_t index = (uint32_t)total++;
+        const uint32_t index = (uint32_t)counts.total++;
         ss_diff_t df;
         run_test(cpu, &test, &df);
         const bool pass[CHECK_COUNT] = {[CHECK_STATE] = state_ok(&df),
-                                        [CHECK_CYCLES] = !df.cycles_diff};
+                                        [CHECK_CYCLES] = !df.cycles_diff,
+                                        [CHECK_BUS] = !df.bus_diff};
         if (!pass[CHECK_STATE] && !df.other_diff && (df.sr_diff & ~mask) == 0)
-            undef_only++;
+            counts.undef_only++;
+        if (df.bus_order_only)
+            counts.bus_order_only++;
         bool is_new = false;
         for (int k = 0; ok && k < CHECK_COUNT; k++)
             ok = record_result(&oc[k], &checks[k], index, pass[k], &is_new);
-        if (ok && (!pass[CHECK_STATE] || !pass[CHECK_CYCLES]) && shown < opt->details)
+        if (ok && (!pass[CHECK_STATE] || !pass[CHECK_CYCLES] || !pass[CHECK_BUS]) &&
+            shown < opt->details)
             format_detail(&details[shown++], &test, index, &df, is_new);
     }
     if (ok && !ps.failed)
@@ -881,12 +1147,13 @@ static bool run_op_file(mc68k_state_t *cpu, const char *path, const char *op,
         checks[k].regressions += oc[k].regressions;
         checks[k].fixed += fixed[k];
     }
-    print_op_summary(op, total, undef_only, oc, fixed, checks);
+    print_op_summary(op, &counts, oc, fixed, checks);
     for (int i = 0; i < shown; i++)
         printf("%s\n", details[i].line);
     free(details);
-    *total_out += total;
-    *undef_only_out += undef_only;
+    counts_out->total += counts.total;
+    counts_out->undef_only += counts.undef_only;
+    counts_out->bus_order_only += counts.bus_order_only;
     return true;
 }
 
@@ -951,6 +1218,7 @@ static void usage(const char *argv0) {
     fprintf(stderr,
             "usage: %s --data DIR [--baseline FILE] [--write-baseline FILE]\n"
             "          [--cycle-baseline FILE] [--write-cycle-baseline FILE]\n"
+            "          [--bus-baseline FILE] [--write-bus-baseline FILE]\n"
             "          [--report] [--details N] [--only OP]\n",
             argv0);
 }
@@ -971,6 +1239,10 @@ static bool parse_args(int argc, char **argv, ss_options_t *opt, ss_check_t chec
             checks[CHECK_CYCLES].baseline_path = argv[++i];
         else if (strcmp(a, "--write-cycle-baseline") == 0 && has_value)
             checks[CHECK_CYCLES].write_baseline_path = argv[++i];
+        else if (strcmp(a, "--bus-baseline") == 0 && has_value)
+            checks[CHECK_BUS].baseline_path = argv[++i];
+        else if (strcmp(a, "--write-bus-baseline") == 0 && has_value)
+            checks[CHECK_BUS].write_baseline_path = argv[++i];
         else if (strcmp(a, "--only") == 0 && has_value)
             opt->only = argv[++i];
         else if (strcmp(a, "--details") == 0 && has_value) {
@@ -987,12 +1259,13 @@ static bool parse_args(int argc, char **argv, ss_options_t *opt, ss_check_t chec
     return opt->data_dir != NULL;
 }
 
-static void print_totals(uint64_t total, uint64_t undef_only, const ss_check_t checks[CHECK_COUNT]) {
+static void print_totals(const ss_counts_t *counts, const ss_check_t checks[CHECK_COUNT]) {
     printf("TOTAL         ");
     for (int k = 0; k < CHECK_COUNT; k++)
-        printf("  %s %" PRIu64 "/%" PRIu64 " (%.2f%%)", checks[k].label, checks[k].passed, total,
-               percent(checks[k].passed, total));
-    printf("  undefined-flags-only=%" PRIu64 "\n", undef_only);
+        printf("  %s %" PRIu64 "/%" PRIu64 " (%.2f%%)", checks[k].label, checks[k].passed,
+               counts->total, percent(checks[k].passed, counts->total));
+    printf("  undefined-flags-only=%" PRIu64 "  bus-order-only=%" PRIu64 "\n", counts->undef_only,
+           counts->bus_order_only);
     for (int k = 0; k < CHECK_COUNT; k++) {
         if (!checks[k].baseline_path)
             continue;
@@ -1016,6 +1289,7 @@ int main(int argc, char **argv) {
     ss_check_t checks[CHECK_COUNT] = {
         [CHECK_STATE] = {.label = "state", .write_option = "--write-baseline"},
         [CHECK_CYCLES] = {.label = "cycles", .write_option = "--write-cycle-baseline"},
+        [CHECK_BUS] = {.label = "bus", .write_option = "--write-bus-baseline"},
     };
     ss_options_t opt;
     if (!parse_args(argc, argv, &opt, checks)) {
@@ -1042,7 +1316,7 @@ int main(int argc, char **argv) {
     if (!ok)
         fprintf(stderr, "error: mc68k_create_model failed\n");
 
-    uint64_t total = 0, undef_only = 0;
+    ss_counts_t counts = {0};
     size_t ran = 0;
     for (size_t i = 0; ok && i < nfiles; i++) {
         char op[OP_MAX_LEN];
@@ -1062,7 +1336,7 @@ int main(int argc, char **argv) {
             ok = false;
             break;
         }
-        ok = run_op_file(cpu, path, op, &opt, checks, &total, &undef_only);
+        ok = run_op_file(cpu, path, op, &opt, checks, &counts);
         ran++;
     }
     if (ok && opt.only && ran == 0) {
@@ -1070,7 +1344,7 @@ int main(int argc, char **argv) {
         ok = false;
     }
     if (ok)
-        print_totals(total, undef_only, checks);
+        print_totals(&counts, checks);
     for (int k = 0; ok && k < CHECK_COUNT; k++)
         if (checks[k].write_baseline_path)
             ok = write_baseline(checks[k].write_baseline_path, &checks[k].failed, checks[k].label,
