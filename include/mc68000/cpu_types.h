@@ -121,6 +121,16 @@ typedef struct mc68k_state mc68k_state_t;
 typedef int (*mc68k_trap_fn_t)(mc68k_state_t *cpu, int trap_num, void *ctx);
 
 /*
+ * Line-F 例外（ベクタ 11）の通知コールバック型（mc68k_set_linef_hook()）
+ *
+ *   pc     : F-line 命令の番地（命令先頭）。積まれる PC とは限らない
+ *            （68040/060 FPU の format $2/$4 は次の命令を積む）
+ *   opword : CPU が実際にフェッチした命令語
+ * 戻り値なし。例外処理の挙動は変えない。
+ */
+typedef void (*mc68k_linef_fn_t)(mc68k_state_t *cpu, uint32_t pc, uint16_t opword, void *ctx);
+
+/*
  * IRQレベル問い合わせコールバック型（pull型割り込み受付）
  *
  * 戻り値 = 現在 IPL0-2 に出ている割り込みレベル（0 = 要求なし、1-7）。

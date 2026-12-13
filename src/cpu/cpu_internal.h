@@ -488,6 +488,10 @@ struct mc68k_state {
     mc68k_trap_fn_t trap_fn;
     void *trap_ctx;
 
+    /* Line-F 例外（ベクタ 11）の通知（NULL なら通知しない。mc68k_set_linef_hook()） */
+    mc68k_linef_fn_t linef_fn;
+    void *linef_ctx;
+
     /* PC トレース・リングバッファ（白帯/暴走検出時に実行パスをダンプ）。
      * pc_ring_on が真のときだけ記録する（常時記録は性能低下するため既定オフ）。 */
     mc68k_pc_ring_entry_t pc_ring[PC_RING_SIZE];

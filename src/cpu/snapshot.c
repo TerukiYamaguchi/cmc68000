@@ -62,6 +62,8 @@ static const snapshot_exclude_range_t snapshot_excludes[] = {
     EXCLUDE(entry_probe_active),
     EXCLUDE(trap_fn),
     EXCLUDE(trap_ctx),
+    EXCLUDE(linef_fn),
+    EXCLUDE(linef_ctx),
     EXCLUDE(pc_ring),
     EXCLUDE(pc_ring_pos),
     EXCLUDE(pc_ring_count),

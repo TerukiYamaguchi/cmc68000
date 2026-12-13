@@ -320,6 +320,13 @@ void mc68k_reset(mc68k_state_t *cpu) {
 #define BUSCR_LE  UINT32_C(0x20000000)
 #define BUSCR_SLE UINT32_C(0x10000000)
 
+/* Line-F 例外（ベクタ 11）をホストへ通知する（mc68k_set_linef_hook()）。
+ * 例外前の SR・A7 のまま呼ぶため、SR を切り替える前に置く。 */
+static void notify_linef(mc68k_state_t *cpu, uint16_t vector) {
+    if (vector == 11 && cpu->linef_fn)
+        cpu->linef_fn(cpu, cpu->instr_pc, cpu->instr_ir, cpu->linef_ctx);
+}
+
 static void buscr_save_for_exception(mc68k_state_t *cpu) {
     /* buscr は 060 以外では常に 0 なので、他のモデルでは何も変わらない。 */
     uint32_t b = cpu->buscr;
@@ -1484,6 +1491,7 @@ static int dispatch_exception_body(mc68k_state_t *cpu, uint32_t pushed_pc, uint1
 
     if (!cpu_exception_frame_origin_begin(cpu, saved_sr, pushed_pc))
         return 0;
+    notify_linef(cpu, vector);
     buscr_save_for_exception(cpu);
 
     cpu_set_sr(cpu, (uint16_t)((saved_sr | SR_S) & ~(SR_T1 | SR_T0)));
@@ -1590,6 +1598,7 @@ static int dispatch_fpu040_exception_body(mc68k_state_t *cpu, uint8_t format, ui
 
     if (!cpu_exception_frame_origin_begin(cpu, saved_sr, pushed_pc))
         return 0;
+    notify_linef(cpu, vector);
     buscr_save_for_exception(cpu);
     cpu_set_sr(cpu, (uint16_t)((saved_sr | SR_S) & ~(SR_T1 | SR_T0)));
 
@@ -2485,6 +2494,13 @@ void mc68k_set_trap_handler(mc68k_state_t *cpu, mc68k_trap_fn_t fn, void *ctx) {
         return;
     cpu->trap_fn = fn;
     cpu->trap_ctx = ctx;
+}
+
+void mc68k_set_linef_hook(mc68k_state_t *cpu, mc68k_linef_fn_t fn, void *ctx) {
+    if (!cpu)
+        return;
+    cpu->linef_fn = fn;
+    cpu->linef_ctx = ctx;
 }
 
 void mc68k_set_dreg(mc68k_state_t *cpu, int n, uint32_t val) {
